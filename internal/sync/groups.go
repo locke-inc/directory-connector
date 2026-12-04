@@ -171,7 +171,7 @@ func (e *Engine) SyncMembership(result *Result) {
 func (e *Engine) groupIncluded(group *ldap.ADGroup) bool {
 	if len(e.syncCfg.GroupExclude) > 0 {
 		for _, pattern := range e.syncCfg.GroupExclude {
-			if matchDNPattern(group.DistinguishedName, pattern) {
+			if groupMatchesPattern(group, pattern) {
 				return false
 			}
 		}
@@ -179,7 +179,7 @@ func (e *Engine) groupIncluded(group *ldap.ADGroup) bool {
 
 	if len(e.syncCfg.GroupInclude) > 0 {
 		for _, pattern := range e.syncCfg.GroupInclude {
-			if matchDNPattern(group.DistinguishedName, pattern) {
+			if groupMatchesPattern(group, pattern) {
 				return true
 			}
 		}
@@ -187,6 +187,12 @@ func (e *Engine) groupIncluded(group *ldap.ADGroup) bool {
 	}
 
 	return true
+}
+
+// Keep existing full-DN/glob matching and also accept an exact common name,
+// as used by customer configurations such as group_include: ["LockeUsers"].
+func groupMatchesPattern(group *ldap.ADGroup, pattern string) bool {
+	return matchDNPattern(group.DistinguishedName, pattern) || strings.EqualFold(group.CN, pattern)
 }
 
 func matchDNPattern(dn, pattern string) bool {

@@ -28,6 +28,8 @@ The AD checkpoint advances only after the batch's provisioning, deletion and gro
 
 Run `go test -race ./...` for synthetic loopback LDAP/SCIM/SSE coverage, including failed operations, SQLite reopen and tombstone replay. Group creation followed by a crash before local state persistence still needs explicit external-ID recovery; a later SCIM 409 is surfaced as a failed sync rather than silently completed.
 
+Group include/exclude filters accept exact common names (case-insensitive), full distinguished names and existing DN glob patterns. Exclusions take precedence. For example, `group_include: ["LockeUsers"]` includes that exact group name without including other groups. These filters select groups; the separate LDAP user filter controls person provisioning.
+
 ## How It Works
 
 ```
