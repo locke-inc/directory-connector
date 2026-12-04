@@ -1,8 +1,6 @@
 package sync
 
 import (
-	"time"
-
 	"github.com/locke-inc/directory-connector/internal/ldap"
 	"github.com/rs/zerolog/log"
 )
@@ -42,6 +40,7 @@ func (e *Engine) FullSync() (*Result, error) {
 	stateUsers, err := e.store.GetAllUsers()
 	if err != nil {
 		log.Error().Err(err).Msg("failed to load state users for reconciliation")
+		result.Errors++
 	} else {
 		for _, stateUser := range stateUsers {
 			if _, exists := adUserMap[stateUser.ObjectGUID]; !exists {
@@ -52,7 +51,11 @@ func (e *Engine) FullSync() (*Result, error) {
 						result.Errors++
 						continue
 					}
-					e.store.DeleteUser(stateUser.ObjectGUID)
+					if err := e.store.DeleteUser(stateUser.ObjectGUID); err != nil {
+						log.Error().Err(err).Msg("failed to remove deleted person from state")
+						result.Errors++
+						continue
+					}
 				}
 				result.Deleted++
 			}
@@ -63,23 +66,13 @@ func (e *Engine) FullSync() (*Result, error) {
 	groupsCreated, _, groupErr := e.SyncGroups()
 	if groupErr != nil {
 		log.Error().Err(groupErr).Msg("group sync failed")
+		result.Errors++
 	} else if groupsCreated > 0 {
 		log.Info().Int("groups_created", groupsCreated).Msg("groups synced")
 	}
 	e.SyncMembership(result)
 
-	// Update high-water mark to current
-	if maxUSN > 0 && !e.dryRun {
-		if err := e.store.SetHighWaterMark(maxUSN); err != nil {
-			log.Error().Err(err).Msg("failed to update high-water mark")
-		}
-	}
-
-	if !e.dryRun {
-		e.store.SetLastSync(time.Now())
-		e.store.SetLastFullSync(time.Now())
-		e.store.SetLastError("")
-	}
+	e.finishSync(result, maxUSN, true)
 
 	return result, nil
 }

@@ -24,6 +24,10 @@ That's too much friction for a security product targeting enterprises who specif
 
 Sync is incremental — it uses AD's `uSNChanged` counter to only query objects that changed since last sync. A full reconciliation runs every 6 hours as a consistency check.
 
+The AD checkpoint advances only after the batch's provisioning, deletion and group operations are confirmed. Failed batches keep their checkpoint and report an incomplete status. Group membership state records confirmed SCIM operations, so failed grants/revokes are retried even when AD has no new person changes; confirmed state survives daemon restarts. Membership-only AD changes also trigger group reconciliation. This does not make service/DC/API outages successful or verify customer Windows/AD policies.
+
+Run `go test -race ./...` for synthetic loopback LDAP/SCIM/SSE coverage, including failed operations, SQLite reopen and tombstone replay. Group creation followed by a crash before local state persistence still needs explicit external-ID recovery; a later SCIM 409 is surfaced as a failed sync rather than silently completed.
+
 ## How It Works
 
 ```

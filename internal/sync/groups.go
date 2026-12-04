@@ -1,7 +1,9 @@
 package sync
 
 import (
+	"errors"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/locke-inc/directory-connector/internal/ldap"
@@ -25,7 +27,11 @@ func (e *Engine) SyncGroups() (created, updated int, err error) {
 			continue
 		}
 
-		existing, _ := e.store.GetGroup(adGroup.ObjectGUID)
+		existing, stateErr := e.store.GetGroup(adGroup.ObjectGUID)
+		if stateErr != nil {
+			err = errors.Join(err, stateErr)
+			continue
+		}
 
 		if existing == nil {
 			log.Info().Str("group", adGroup.CN).Msg("syncing new group to SCIM")
@@ -36,116 +42,128 @@ func (e *Engine) SyncGroups() (created, updated int, err error) {
 				})
 				if scimErr != nil {
 					log.Error().Err(scimErr).Str("group", adGroup.CN).Msg("SCIM group create failed")
+					err = errors.Join(err, scimErr)
 					continue
 				}
-				e.store.UpsertGroup(&state.SyncedGroup{
-					ObjectGUID: adGroup.ObjectGUID,
-					CN:         adGroup.CN,
-					Members:    state.MemberOfJSON(adGroup.Members),
+				if stateErr := e.store.UpsertGroup(&state.SyncedGroup{
+					ObjectGUID:  adGroup.ObjectGUID,
+					CN:          adGroup.CN,
+					Members:     "[]",
 					SCIMGroupID: scimGroup.ID,
-				})
+				}); stateErr != nil {
+					err = errors.Join(err, stateErr)
+					continue
+				}
 			}
 			created++
 		} else if existing.CN != adGroup.CN {
 			log.Info().Str("group", adGroup.CN).Msg("group renamed")
 			if !e.dryRun {
-				e.store.UpsertGroup(&state.SyncedGroup{
+				if stateErr := e.store.UpsertGroup(&state.SyncedGroup{
 					ObjectGUID:  adGroup.ObjectGUID,
 					CN:          adGroup.CN,
-					Members:     state.MemberOfJSON(adGroup.Members),
+					Members:     existing.Members,
 					SCIMGroupID: existing.SCIMGroupID,
-				})
+				}); stateErr != nil {
+					err = errors.Join(err, stateErr)
+					continue
+				}
 			}
 			updated++
 		}
 	}
 
-	return created, updated, nil
+	return created, updated, err
 }
 
 func (e *Engine) SyncMembership(result *Result) {
 	groups, err := e.store.GetAllGroups()
 	if err != nil {
 		log.Error().Err(err).Msg("failed to load groups for membership sync")
+		result.Errors++
 		return
 	}
-
 	allUsers, err := e.store.GetAllUsers()
 	if err != nil {
-		log.Error().Err(err).Msg("failed to load users for membership sync")
+		log.Error().Err(err).Msg("failed to load people for membership sync")
+		result.Errors++
 		return
 	}
-
-	// Build DN → username lookup
-	userByGUID := make(map[string]*state.SyncedUser, len(allUsers))
-	for _, u := range allUsers {
-		userByGUID[u.ObjectGUID] = u
-	}
-
 	for _, group := range groups {
 		if group.SCIMGroupID == "" {
 			continue
 		}
-
-		currentMembers, _ := state.ParseMemberOf(group.Members)
-		currentSet := make(map[string]bool, len(currentMembers))
-		for _, m := range currentMembers {
-			currentSet[m] = true
+		members, err := state.ParseMemberOf(group.Members)
+		if err != nil {
+			log.Error().Err(err).Msg("invalid confirmed group membership")
+			result.Errors++
+			continue
 		}
-
-		// Get fresh membership from AD group state
-		// We need to look up actual AD members for this group
-		// The stored Members field has the latest from the last sync
-		// Compare against user memberOf attributes to detect changes
-		for _, user := range allUsers {
-			userGroups, _ := state.ParseMemberOf(user.MemberOf)
-			isMember := false
-			for _, g := range userGroups {
-				if dnMatchesGroup(g, group.CN) {
-					isMember = true
+		confirmed := make(map[string]bool, len(members))
+		for _, member := range members {
+			confirmed[member] = true
+		}
+		desired := make(map[string]bool)
+		valid := true
+		for _, person := range allUsers {
+			personGroups, err := state.ParseMemberOf(person.MemberOf)
+			if err != nil {
+				result.Errors++
+				valid = false
+				break
+			}
+			if person.Disabled {
+				continue
+			}
+			for _, dn := range personGroups {
+				if dnMatchesGroup(dn, group.CN) {
+					desired[person.Username] = true
 					break
 				}
 			}
-
-			wasKnownMember := currentSet[user.Username]
-
-			if isMember && !wasKnownMember {
-				log.Info().Str("user", user.Username).Str("group", group.CN).Msg("adding user to group")
-				if !e.dryRun {
-					if err := e.scim.AddGroupMember(group.SCIMGroupID, user.Username); err != nil {
-						log.Error().Err(err).Str("user", user.Username).Str("group", group.CN).Msg("SCIM add member failed")
-						result.Errors++
-					}
-				}
-			} else if !isMember && wasKnownMember {
-				log.Info().Str("user", user.Username).Str("group", group.CN).Msg("removing user from group")
-				if !e.dryRun {
-					if err := e.scim.RemoveGroupMember(group.SCIMGroupID, user.Username); err != nil {
-						log.Error().Err(err).Str("user", user.Username).Str("group", group.CN).Msg("SCIM remove member failed")
-						result.Errors++
-					}
-				}
-			}
 		}
-
-		// Update stored membership to current state
-		if !e.dryRun {
-			var memberUsernames []string
-			for _, user := range allUsers {
-				userGroups, _ := state.ParseMemberOf(user.MemberOf)
-				for _, g := range userGroups {
-					if dnMatchesGroup(g, group.CN) {
-						memberUsernames = append(memberUsernames, user.Username)
-						break
-					}
+		if !valid {
+			continue
+		}
+		for person := range desired {
+			if confirmed[person] {
+				continue
+			}
+			if !e.dryRun {
+				if err := e.scim.AddGroupMember(group.SCIMGroupID, person); err != nil {
+					log.Error().Err(err).Str("group", group.CN).Msg("SCIM add member failed")
+					result.Errors++
+					continue
 				}
 			}
-			e.store.UpsertGroup(&state.SyncedGroup{
-				ObjectGUID:  group.ObjectGUID,
-				CN:          group.CN,
-				Members:     state.MemberOfJSON(memberUsernames),
-				SCIMGroupID: group.SCIMGroupID,
-			})
+			confirmed[person] = true
+		}
+		// Iterate confirmed members, including people deleted from local state. A
+		// failed removal must remain recorded so the next cycle retries it.
+		for person := range confirmed {
+			if desired[person] {
+				continue
+			}
+			if !e.dryRun {
+				if err := e.scim.RemoveGroupMember(group.SCIMGroupID, person); err != nil {
+					log.Error().Err(err).Str("group", group.CN).Msg("SCIM remove member failed")
+					result.Errors++
+					continue
+				}
+			}
+			delete(confirmed, person)
+		}
+		if !e.dryRun {
+			members := make([]string, 0, len(confirmed))
+			for person := range confirmed {
+				members = append(members, person)
+			}
+			sort.Strings(members)
+			group.Members = state.MemberOfJSON(members)
+			if err := e.store.UpsertGroup(group); err != nil {
+				log.Error().Err(err).Str("group", group.CN).Msg("failed to persist confirmed group membership")
+				result.Errors++
+			}
 		}
 	}
 }
