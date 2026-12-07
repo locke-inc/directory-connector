@@ -256,6 +256,26 @@ func (r *enterpriseRig) setUsers(users ...*goldap.Entry) {
 	r.directory.users = users
 	r.directory.mu.Unlock()
 }
+
+const enterpriseGroupDN = "CN=Finance,DC=test"
+const enterpriseGroupRawID = "0123456789abcdef"
+
+var enterpriseGroupID = directory.FormatObjectGUID([]byte(enterpriseGroupRawID), "base64")
+
+func (r *enterpriseRig) seedGroup(t *testing.T, members string) {
+	t.Helper()
+	r.directory.mu.Lock()
+	r.directory.groups = []*goldap.Entry{goldap.NewEntry(enterpriseGroupDN, map[string][]string{
+		"cn": {"Finance"}, "objectGUID": {enterpriseGroupRawID},
+	})}
+	r.directory.mu.Unlock()
+	if err := r.store.UpsertGroup(&state.SyncedGroup{
+		ObjectGUID: enterpriseGroupID, CN: "Finance", SCIMGroupID: "group-test", Members: members,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (r *enterpriseRig) resetCalls() { r.mu.Lock(); r.calls = nil; r.mu.Unlock() }
 func (r *enterpriseRig) requireCall(t *testing.T, method, path string) {
 	t.Helper()
@@ -352,9 +372,7 @@ func TestEnterpriseGroupFailureRetried(t *testing.T) {
 	r := enterpriseSetup(t)
 	r.setUsers(enterprisePerson("alice", "1", false, "CN=Finance,DC=test"))
 	r.run(t, false, false)
-	if err := r.store.UpsertGroup(&state.SyncedGroup{ObjectGUID: "g", CN: "Finance", SCIMGroupID: "group-test", Members: "[]"}); err != nil {
-		t.Fatal(err)
-	}
+	r.seedGroup(t, "[]")
 	r.status = 403
 	r.run(t, false, false)
 	r.status = 200
@@ -431,15 +449,30 @@ func TestEnterpriseMembershipOnlyChange(t *testing.T) {
 	r := enterpriseSetup(t)
 	r.setUsers(enterprisePerson("alice", "1", false))
 	r.run(t, false, false)
-	if err := r.store.UpsertGroup(&state.SyncedGroup{ObjectGUID: "g", CN: "Finance", SCIMGroupID: "group-test", Members: "[]"}); err != nil {
-		t.Fatal(err)
-	}
+	r.seedGroup(t, "[]")
 	r.resetCalls()
 	r.setUsers(enterprisePerson("alice", "2", false, "CN=Finance,DC=test"))
 	r.run(t, false, true)
 	r.requireCall(t, "PATCH", "/scim/v2/Groups/group-test")
 	r.resetCalls()
 	r.setUsers(enterprisePerson("alice", "3", false))
+	r.run(t, false, true)
+	r.requireCall(t, "PATCH", "/scim/v2/Groups/group-test")
+}
+
+func TestEnterpriseMembershipUsesExactDirectoryGroup(t *testing.T) {
+	r := enterpriseSetup(t)
+	r.setUsers(enterprisePerson("alice", "1", false, "CN=Finance,OU=Other,DC=test"))
+	r.run(t, false, false)
+	r.seedGroup(t, "[]")
+	r.resetCalls()
+
+	r.run(t, false, true)
+	if len(r.calls) != 0 {
+		t.Fatal("the same common name in another OU must not cause a membership write")
+	}
+
+	r.setUsers(enterprisePerson("alice", "2", false, "cn=finance,dc=test"))
 	r.run(t, false, true)
 	r.requireCall(t, "PATCH", "/scim/v2/Groups/group-test")
 }

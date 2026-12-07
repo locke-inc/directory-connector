@@ -63,14 +63,21 @@ func (e *Engine) FullSync() (*Result, error) {
 	}
 
 	// Sync groups and membership
-	groupsCreated, _, groupErr := e.SyncGroups()
+	directoryGroups, groupErr := e.directoryGroups()
 	if groupErr != nil {
-		log.Error().Err(groupErr).Msg("group sync failed")
+		log.Error().Err(groupErr).Msg("directory group search failed")
 		result.Errors++
-	} else if groupsCreated > 0 {
-		log.Info().Int("groups_created", groupsCreated).Msg("groups synced")
+	} else {
+		groupsCreated, _, groupErr := e.syncGroups(directoryGroups)
+		if groupErr != nil {
+			log.Error().Err(groupErr).Msg("group sync failed")
+			result.Errors++
+		}
+		if groupsCreated > 0 {
+			log.Info().Int("groups_created", groupsCreated).Msg("groups synced")
+		}
+		e.syncMembership(result, directoryGroups)
 	}
-	e.SyncMembership(result)
 
 	e.finishSync(result, maxUSN, true)
 

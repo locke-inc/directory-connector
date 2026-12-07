@@ -2,31 +2,39 @@ package sync
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	goldap "github.com/go-ldap/ldap/v3"
 	"github.com/locke-inc/directory-connector/internal/ldap"
 	"github.com/locke-inc/directory-connector/internal/scim"
 	"github.com/locke-inc/directory-connector/internal/state"
 	"github.com/rs/zerolog/log"
 )
 
-func (e *Engine) SyncGroups() (created, updated int, err error) {
-	baseDN := e.groupSearchBase()
-
-	entries, err := e.ldap.SearchGroups(baseDN, e.syncCfg.GroupFilter)
+func (e *Engine) directoryGroups() ([]*ldap.ADGroup, error) {
+	entries, err := e.ldap.SearchGroups(e.groupSearchBase(), e.syncCfg.GroupFilter)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 
+	groups := make([]*ldap.ADGroup, 0, len(entries))
 	for _, entry := range entries {
-		adGroup := ldap.ExtractGroup(entry, e.mapCfg.UserIDFormat)
-
-		if !e.groupIncluded(adGroup) {
-			continue
+		group := ldap.ExtractGroup(entry, e.mapCfg.UserIDFormat)
+		if e.groupIncluded(group) {
+			if group.ObjectGUID == "" {
+				return nil, fmt.Errorf("AD group %q has no valid objectGUID", group.CN)
+			}
+			groups = append(groups, group)
 		}
+	}
+	return groups, nil
+}
 
+func (e *Engine) syncGroups(groups []*ldap.ADGroup) (created, updated int, err error) {
+	for _, adGroup := range groups {
 		existing, stateErr := e.store.GetGroup(adGroup.ObjectGUID)
 		if stateErr != nil {
 			err = errors.Join(err, stateErr)
@@ -76,12 +84,35 @@ func (e *Engine) SyncGroups() (created, updated int, err error) {
 	return created, updated, err
 }
 
-func (e *Engine) SyncMembership(result *Result) {
+// A full sync supplies its existing LDAP snapshot. An incremental sync loads
+// the current group identities only when there are groups to reconcile.
+func (e *Engine) syncMembership(result *Result, directoryGroups []*ldap.ADGroup) {
 	groups, err := e.store.GetAllGroups()
 	if err != nil {
 		log.Error().Err(err).Msg("failed to load groups for membership sync")
 		result.Errors++
 		return
+	}
+	if len(groups) == 0 {
+		return
+	}
+	if directoryGroups == nil {
+		directoryGroups, err = e.directoryGroups()
+		if err != nil {
+			log.Error().Err(err).Msg("failed to read directory group identities")
+			result.Errors++
+			return
+		}
+	}
+	groupDNs := make(map[string]*goldap.DN, len(directoryGroups))
+	for _, group := range directoryGroups {
+		dn, err := goldap.ParseDN(group.DistinguishedName)
+		if err != nil || len(dn.RDNs) == 0 {
+			log.Error().Err(err).Str("group", group.CN).Msg("invalid directory group DN")
+			result.Errors++
+			continue
+		}
+		groupDNs[group.ObjectGUID] = dn
 	}
 	allUsers, err := e.store.GetAllUsers()
 	if err != nil {
@@ -90,7 +121,8 @@ func (e *Engine) SyncMembership(result *Result) {
 		return
 	}
 	for _, group := range groups {
-		if group.SCIMGroupID == "" {
+		groupDN := groupDNs[group.ObjectGUID]
+		if group.SCIMGroupID == "" || groupDN == nil {
 			continue
 		}
 		members, err := state.ParseMemberOf(group.Members)
@@ -116,7 +148,7 @@ func (e *Engine) SyncMembership(result *Result) {
 				continue
 			}
 			for _, dn := range personGroups {
-				if dnMatchesGroup(dn, group.CN) {
+				if memberDN, err := goldap.ParseDN(dn); err == nil && groupDN.EqualFold(memberDN) {
 					desired[person.Username] = true
 					break
 				}
@@ -201,8 +233,4 @@ func matchDNPattern(dn, pattern string) bool {
 		return matched
 	}
 	return strings.EqualFold(dn, pattern)
-}
-
-func dnMatchesGroup(dn, cn string) bool {
-	return strings.HasPrefix(strings.ToLower(dn), "cn="+strings.ToLower(cn)+",")
 }

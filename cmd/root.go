@@ -12,10 +12,12 @@ import (
 )
 
 var cfgFile string
+var version = "dev"
 
 var rootCmd = &cobra.Command{
-	Use:   "locke-connector",
-	Short: "Locke Directory Connector — sync Active Directory users to Locke via SCIM",
+	Use:     "locke-connector",
+	Version: version,
+	Short:   "Locke Directory Connector — sync Active Directory users to Locke via SCIM",
 	Long: `A lightweight agent that reads users and groups from on-premises Active Directory
 via LDAP and provisions them to Locke's SCIM endpoints. No cloud intermediary required.`,
 }

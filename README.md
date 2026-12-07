@@ -24,7 +24,7 @@ That's too much friction for a security product targeting enterprises who specif
 
 Sync is incremental — it uses AD's `uSNChanged` counter to only query objects that changed since last sync. A full reconciliation runs every 6 hours as a consistency check.
 
-The AD checkpoint advances only after the batch's provisioning, deletion and group operations are confirmed. Failed batches keep their checkpoint and report an incomplete status. Group membership state records confirmed SCIM operations, so failed grants/revokes are retried even when AD has no new person changes; confirmed state survives daemon restarts. Membership-only AD changes also trigger group reconciliation. This does not make service/DC/API outages successful or verify customer Windows/AD policies.
+The AD checkpoint advances only after the batch's provisioning, deletion and group operations are confirmed. Failed batches keep their checkpoint and report an incomplete status. Group membership state records confirmed SCIM operations, so failed grants/revokes are retried even when AD has no new person changes; confirmed state survives daemon restarts. Membership-only AD changes also trigger group reconciliation. The connector resolves each stored group by its AD object GUID and matches membership against the full distinguished name. Group membership is left alone when the configured LDAP search no longer returns that group; resolve removed or excluded groups against SCIM before retiring their state. This does not make service/DC/API outages successful or verify customer Windows/AD policies.
 
 Run `go test -race ./...` for synthetic loopback LDAP/SCIM/SSE coverage, including failed operations, SQLite reopen and tombstone replay. Group creation followed by a crash before local state persistence still needs explicit external-ID recovery; a later SCIM 409 is surfaced as a failed sync rather than silently completed.
 
@@ -348,7 +348,9 @@ Download binaries from [GitHub Releases](https://github.com/locke-inc/directory-
 | Linux x64 | `locke-connector-linux-amd64` |
 | macOS ARM64 | `locke-connector-darwin-arm64` |
 
-## Current Status
+Run `locke-connector --version` to verify the installed build.
+
+**v0.1.2** — Retry incomplete SCIM changes, preserve confirmed group membership across retries, and match group filters by common name or distinguished name.
 
 **v0.1.0** — First production deployment. Includes:
 - SCIM user/group provisioning from Active Directory

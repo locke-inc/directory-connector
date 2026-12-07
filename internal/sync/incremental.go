@@ -92,7 +92,7 @@ func (e *Engine) IncrementalSync() (*Result, error) {
 
 	// Reconcile persisted membership even when AD has no new person changes:
 	// a prior PATCH may have failed after person state was saved.
-	e.SyncMembership(result)
+	e.syncMembership(result, nil)
 	e.finishSync(result, maxUSN, false)
 
 	return result, nil

@@ -57,9 +57,7 @@ func TestEnterpriseRetryRevokeAfterRestartWithoutADChanges(t *testing.T) {
 	r := enterpriseSetup(t)
 	r.setUsers(enterprisePerson("alice", "1", false, "CN=Finance,DC=test"))
 	r.run(t, false, false)
-	if err := r.store.UpsertGroup(&state.SyncedGroup{ObjectGUID: "g", CN: "Finance", SCIMGroupID: "group-test", Members: `["alice"]`}); err != nil {
-		t.Fatal(err)
-	}
+	r.seedGroup(t, `["alice"]`)
 	// Profile/memberOf state already advanced, while a group operation has not.
 	r.setUsers(enterprisePerson("alice", "2", false))
 	r.status = 403
@@ -67,7 +65,7 @@ func TestEnterpriseRetryRevokeAfterRestartWithoutADChanges(t *testing.T) {
 	if out.Errors == 0 {
 		t.Fatal("expected revoke failure")
 	}
-	group, _ := r.store.GetGroup("g")
+	group, _ := r.store.GetGroup(enterpriseGroupID)
 	if group.Members != `["alice"]` {
 		t.Fatal("failed revoke discarded confirmed membership")
 	}
@@ -81,7 +79,7 @@ func TestEnterpriseRetryRevokeAfterRestartWithoutADChanges(t *testing.T) {
 		t.Fatalf("revoke retry failed: %+v", out)
 	}
 	r.requireCall(t, "PATCH", "/scim/v2/Groups/group-test")
-	group, _ = r.store.GetGroup("g")
+	group, _ = r.store.GetGroup(enterpriseGroupID)
 	if group.Members != "[]" {
 		t.Fatalf("revoke not persisted: %s", group.Members)
 	}
@@ -129,9 +127,7 @@ func TestEnterpriseDeletedMemberRevokeRetried(t *testing.T) {
 	r := enterpriseSetup(t)
 	r.setUsers(enterprisePerson("alice", "1", false))
 	r.run(t, false, false)
-	if err := r.store.UpsertGroup(&state.SyncedGroup{ObjectGUID: "g", CN: "Finance", SCIMGroupID: "group-test", Members: `["former-person"]`}); err != nil {
-		t.Fatal(err)
-	}
+	r.seedGroup(t, `["former-person"]`)
 	r.status = 403
 	out := r.run(t, false, true)
 	if out.Errors == 0 {
@@ -184,9 +180,7 @@ func TestEnterpriseMalformedMembershipFailsClosed(t *testing.T) {
 	r := enterpriseSetup(t)
 	r.setUsers(enterprisePerson("alice", "1", false))
 	r.run(t, false, false)
-	if err := r.store.UpsertGroup(&state.SyncedGroup{ObjectGUID: "g", CN: "Finance", SCIMGroupID: "group-test", Members: "invalid-json"}); err != nil {
-		t.Fatal(err)
-	}
+	r.seedGroup(t, "invalid-json")
 	r.setUsers(enterprisePerson("alice", "2", false))
 	r.resetCalls()
 	out := r.run(t, false, true)
