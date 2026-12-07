@@ -2,6 +2,8 @@ package sync
 
 import (
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/locke-inc/directory-connector/internal/config"
 	"github.com/locke-inc/directory-connector/internal/ldap"
@@ -165,9 +167,52 @@ func (e *Engine) processUser(adUser *ldap.ADUser, result *Result) {
 		changed = true
 	}
 
+	// Membership-only AD changes must reach the group reconciler even when no
+	// profile attribute needs a SCIM PUT.
+	if existing.MemberOf != state.MemberOfJSON(adUser.MemberOf) {
+		changed = true
+	}
+
 	if changed && !e.dryRun {
 		if err := e.store.UpsertUser(e.adUserToState(adUser)); err != nil {
 			log.Error().Err(err).Str("user", adUser.SAMAccountName).Msg("state update failed")
+			result.Errors++
 		}
+	}
+}
+
+// finishSync only advances the AD cursor after every operation is confirmed.
+// A partially applied batch is safe to replay using the confirmed local state.
+func (e *Engine) finishSync(result *Result, maxUSN int64, full bool) {
+	if e.dryRun {
+		return
+	}
+	if result.Errors == 0 && maxUSN > 0 {
+		current, err := e.store.GetHighWaterMark()
+		if err == nil && maxUSN > current {
+			err = e.store.SetHighWaterMark(maxUSN)
+		}
+		if err != nil {
+			log.Error().Err(err).Msg("failed to update high-water mark")
+			result.Errors++
+		}
+	}
+	if result.Errors == 0 {
+		if err := e.store.SetLastSync(time.Now()); err != nil {
+			result.Errors++
+		}
+		if full {
+			if err := e.store.SetLastFullSync(time.Now()); err != nil {
+				result.Errors++
+			}
+		}
+	}
+	message := ""
+	if result.Errors > 0 {
+		message = fmt.Sprintf("sync incomplete: %d operations failed", result.Errors)
+	}
+	if err := e.store.SetLastError(message); err != nil {
+		log.Error().Err(err).Msg("failed to save sync status")
+		result.Errors++
 	}
 }

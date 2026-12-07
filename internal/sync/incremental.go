@@ -1,7 +1,7 @@
 package sync
 
 import (
-	"time"
+	"strconv"
 
 	"github.com/locke-inc/directory-connector/internal/ldap"
 	"github.com/rs/zerolog/log"
@@ -45,15 +45,31 @@ func (e *Engine) IncrementalSync() (*Result, error) {
 	tombstones, err := e.ldap.SearchDeletedObjects(baseDN, highWaterMark)
 	if err != nil {
 		log.Warn().Err(err).Msg("tombstone search failed (delete detection degraded)")
+		result.Errors++
 	} else {
 		for _, entry := range tombstones {
+			usn, err := strconv.ParseInt(entry.GetAttributeValue("uSNChanged"), 10, 64)
+			if err != nil {
+				log.Error().Err(err).Msg("invalid tombstone checkpoint")
+				result.Errors++
+				continue
+			}
+			if usn > maxUSN {
+				maxUSN = usn
+			}
 			guidBytes := entry.GetRawAttributeValue("objectGUID")
 			if len(guidBytes) != 16 {
+				log.Error().Msg("invalid tombstone objectGUID")
+				result.Errors++
 				continue
 			}
 			objectGUID := ldap.FormatObjectGUID(guidBytes, e.mapCfg.UserIDFormat)
 			existing, err := e.store.GetUser(objectGUID)
-			if err != nil || existing == nil {
+			if err != nil {
+				result.Errors++
+				continue
+			}
+			if existing == nil {
 				continue
 			}
 
@@ -64,28 +80,20 @@ func (e *Engine) IncrementalSync() (*Result, error) {
 					result.Errors++
 					continue
 				}
-				e.store.DeleteUser(objectGUID)
+				if err := e.store.DeleteUser(objectGUID); err != nil {
+					log.Error().Err(err).Msg("failed to remove deleted person from state")
+					result.Errors++
+					continue
+				}
 			}
 			result.Deleted++
 		}
 	}
 
-	// Sync membership changes (based on updated user memberOf)
-	if len(entries) > 0 {
-		e.SyncMembership(result)
-	}
-
-	// Update high-water mark
-	if maxUSN > highWaterMark && !e.dryRun {
-		if err := e.store.SetHighWaterMark(maxUSN); err != nil {
-			log.Error().Err(err).Msg("failed to update high-water mark")
-		}
-	}
-
-	if !e.dryRun {
-		e.store.SetLastSync(time.Now())
-		e.store.SetLastError("")
-	}
+	// Reconcile persisted membership even when AD has no new person changes:
+	// a prior PATCH may have failed after person state was saved.
+	e.syncMembership(result, nil)
+	e.finishSync(result, maxUSN, false)
 
 	return result, nil
 }
